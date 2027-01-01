@@ -254,6 +254,9 @@ struct Hit { cur: vec4f, prev: vec4f };
 @group(1) @binding(1) var B: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(2) var O: texture_2d<f32>;
 @group(1) @binding(3) var<storage, read_write> hit: Hit;
+struct Tiles { n: vec4u, t: array<u32> };
+@group(2) @binding(0) var<storage, read> busy: Tiles;
+@group(2) @binding(1) var<storage, read_write> life: array<atomic<u32>>;
 const G = i32(GRID); const DX = DOM / GRID;
 fn at(c: vec2i) -> vec4f { return textureLoad(A, clamp(c, vec2i(0), vec2i(G-1)), 0); }
 fn wpos(c: vec2i) -> vec2f { return (vec2f(c) + 0.5) * DX - DOM*0.5; }
@@ -268,8 +271,24 @@ fn give(s: vec4f, n: vec4f) -> f32 { // lava handed from s to a lower neighbour 
   let mob = smoothstep(0.10, 0.45, s.z);
   return max(0.0, min(min(d * 0.2, d * s.y * 0.85), s.y * 0.23)) * mob;
 }
-@compute @workgroup_size(8,8) fn flow(@builtin(global_invocation_id) id: vec3u) {
-  let c = vec2i(id.xy); let s = at(c); var slide = 0.0;
+// Only 8x8 tiles with something going on are stepped. Lava moves one cell a step, so a list that
+// includes the neighbours holds for eight steps. A tile stays one round longer, until both textures agree
+fn look(t: vec2i) {
+  for (var i = 0; i < 64; i++) {
+    let c = t*8 + vec2i(i & 7, i >> 3u); let s = at(c);
+    if (s.y > 0.0 || s.w > 0.04 || s.x > textureLoad(O, c, 0).x) {
+      for (var j = 0; j < 9; j++) { let n = t + vec2i(j % 3, j / 3) - 1; if (all(n >= vec2i(0)) && all(n < vec2i(G/8))) { atomicStore(&life[n.y*G/8 + n.x], 2u); } }
+      return;
+    }
+  }
+}
+fn tile(i: u32) -> vec2i { let t = i32(busy.t[i]); return vec2i(t % (G/8), t / (G/8)); }
+@compute @workgroup_size(1) fn mark(@builtin(workgroup_id) id: vec3u) { look(tile(id.x)); }
+@compute @workgroup_size(1) fn markAll(@builtin(workgroup_id) id: vec3u) { look(vec2i(id.xy)); }
+@compute @workgroup_size(8,8) fn flow(@builtin(workgroup_id) w: vec3u, @builtin(local_invocation_id) l: vec3u) { advance(tile(w.x)*8 + vec2i(l.xy)); }
+@compute @workgroup_size(8,8) fn flowAll(@builtin(global_invocation_id) id: vec3u) { advance(vec2i(id.xy)); }
+fn advance(c: vec2i) {
+  let s = at(c); var slide = 0.0;
   let o0 = textureLoad(O, c, 0).x; var out = 0.0; var inn = 0.0; var heat = 0.0;
   var dirs = array<vec2i,4>(vec2i(1,0), vec2i(-1,0), vec2i(0,1), vec2i(0,-1));
   for (var i = 0; i < 4; i++) { let n = at(c + dirs[i]); let dz = n.x - s.x; if (max(s.w, n.w) > 0.04 && abs(dz) > 0.42) { slide += (dz - sign(dz)*0.42) * 0.06; } out += give(s, n); let f = give(n, s); inn += f; heat += f * n.z; }
@@ -316,6 +335,18 @@ fn give(s: vec4f, n: vec4f) -> f32 { // lava handed from s to a lower neighbour 
     }
   }
   textureStore(B, c, s);
+}
+</script>
+
+<script id="tiles" type="x-wgsl">
+struct Tiles { n: atomic<u32>, y: u32, z: u32, w: u32, t: array<u32> };
+@group(1) @binding(0) var<storage, read_write> busy: Tiles;
+@group(1) @binding(1) var<storage, read_write> life: array<u32>;
+@compute @workgroup_size(1) fn clear() { atomicStore(&busy.n, 0u); busy.y = 1u; busy.z = 1u; }
+@compute @workgroup_size(64) fn list(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x; let p = (vec2f(f32(i % 128u), f32(i / 128u)) + 0.5)*DOM/128.0 - DOM*0.5;
+  let l = life[i]; if (l > 0u) { life[i] = l - 1u; }
+  if (l > 0u || distance(p, VENT) < 98.0) { busy.t[atomicAdd(&busy.n, 1u)] = i; } // spatter can land anywhere on the cone
 }
 </script>
 
@@ -835,7 +866,11 @@ const hitB = dev.createBuffer({ size: 32, usage: BU.STORAGE })
 const Lsim = lay('un', 's32', 'un', 'rw'), Lder = lay('un', 's16', 's16'), Lmip = lay('un', 's16'), Lw = lay(filt ? 'tex' : 'un', 'tex', 'tex'), Lbk = lay('s16', 's3')
 const simM = mod('common', 'sim'), dM = mod('common', 'derive'), mM = mod('mip')
 const P = {}
-for (const e of ['init', 'flow', 'pick', 'dig']) P[e] = comp(simM, e, L0, Lsim)
+for (const e of ['init', 'pick', 'dig']) P[e] = comp(simM, e, L0, Lsim)
+const Lbz = lay('ro', 'rw'), Lls = lay('rw', 'rw'), tlM = mod('common', 'tiles')
+for (const e of ['flow', 'flowAll', 'mark', 'markAll']) P[e] = comp(simM, e, L0, Lsim, Lbz)
+for (const e of ['clear', 'list']) P[e] = comp(tlM, e, L0, Lls)
+const busyB = dev.createBuffer({ size: 16 + 4 * 16384, usage: BU.STORAGE | BU.INDIRECT }), lifeB = buf(new Uint32Array(16384).fill(2), BU.STORAGE), bzG = bind(Lbz, busyB, lifeB), lsG = bind(Lls, busyB, lifeB)
 P.derive = comp(dM, 'main', L0, Lder); P.mip = comp(mM, 'main', Lmip)
 const simG = [0, 1].map(i => bind(Lsim, st[i], st[1 - i], orig, hitB))
 const derG = bind(Lder, st[0], vel, emi.createView({ mipLevelCount: 1 }))
@@ -859,12 +894,12 @@ let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4
 const norm = v => { const l = Math.hypot(...v) || 1; return v.map(x => x / l) }
 function ico(div) {
   const t = (1 + 5 ** .5) / 2; let v = [[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]].map(norm)
-  let f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]]
+  const fs = []; let f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]]
   while (div--) {
-    const m = new Map(), mid = (a, b) => { const k = a < b ? a * 1e6 + b : b * 1e6 + a; if (!m.has(k)) { m.set(k, v.length); v.push(norm(v[a].map((x, i) => x + v[b][i]))) } return m.get(k) }
+    fs.push(f); const m = new Map(), mid = (a, b) => { const k = a < b ? a * 1e6 + b : b * 1e6 + a; if (!m.has(k)) { m.set(k, v.length); v.push(norm(v[a].map((x, i) => x + v[b][i]))) } return m.get(k) }
     f = f.flatMap(([a, b, c]) => { const x = mid(a, b), y = mid(b, c), z = mid(c, a); return [[a, x, z], [b, y, x], [c, z, y], [x, y, z]] })
   }
-  return { v, f }
+  return { v, f, fs } // fs: the coarser shapes, which use the first points of v
 }
 function mesh(v, f) {
   const n = v.map(() => [0, 0, 0])
@@ -872,15 +907,16 @@ function mesh(v, f) {
   return { vb: buf(new Float32Array(v.flatMap((p, i) => [...p, ...norm(n[i])])), BU.VERTEX), ib: buf(new Uint32Array(f.flat()), BU.INDEX), n: f.length * 3 }
 }
 function rock(div) { // a boulder split along flat faces, then worn
-  const { v, f } = ico(div), cuts = Array.from({ length: div > 2 ? 34 : 8 }, (_, i) => [norm([rnd() - .5, rnd() - .5, rnd() - .5]), i < 13 ? .46 + rnd() * .45 : .72 + rnd() * .25])
+  const { v, f, fs } = ico(div), cuts = Array.from({ length: div > 2 ? 34 : 8 }, (_, i) => [norm([rnd() - .5, rnd() - .5, rnd() - .5]), i < 13 ? .46 + rnd() * .45 : .72 + rnd() * .25])
   const ax = div < 3 ? [1.25, .8 + rnd() * .3, .65 + rnd() * .3] : [1.2, .75 + rnd() * .3, .8 + rnd() * .3]
   const wv = Array.from({ length: div > 2 ? 12 : 0 }, (_, i) => { const k = 2.2 * 1.45 ** i; return [norm([rnd() - .5, rnd() - .5, rnd() - .5]).map(x => x * k), rnd() * 6.3, .045 / k * 2.2] })
-  return mesh(v.map(d => {
+  const m = mesh(v.map(d => {
     let r = 1.25; for (const [n, h] of cuts) { const c = d[0] * n[0] + d[1] * n[1] + d[2] * n[2]; if (c > .05) r = Math.min(r, h / c) }
     for (const [k, p, a] of wv) r += a * (1 - 2 * Math.abs(Math.sin(d[0] * k[0] + d[1] * k[1] + d[2] * k[2] + p)))
     if (div < 3) r *= .72 + .5 * rnd()
     return d.map((x, i) => x * r * ax[i])
   }), f)
+  return { ...m, less: fs.slice(-2).reverse().map(f => ({ ib: buf(new Uint32Array(f.flat()), BU.INDEX), n: f.length * 3 })) }
 }
 function tree() {
   const v = [], f = []
@@ -960,15 +996,15 @@ const shadow = tex(2048, 2048, 'depth32float', TU.RENDER_ATTACHMENT | TU.TEXTURE
 
 // ---- quality: picked from how fast the lava warmed up, then corrected by the clock
 const LEVELS = [
-  { scale: .5, stones: .25, grid: 5, steps: [14, 30, 3, 6], lava: 720 },
-  { scale: .67, stones: .5, grid: 3, steps: [18, 44, 4, 8], lava: 900 },
+  { scale: .5, stones: .25, grid: 5, cut: 2, sparks: .4, max: 800, steps: [14, 30, 3, 6], lava: 720 },
+  { scale: .67, stones: .5, grid: 3, cut: 1, sparks: .7, max: 1280, steps: [18, 44, 4, 8], lava: 900 },
   { scale: .85, stones: .8, grid: 2, steps: [24, 64, 5, 10], lava: 1080 },
   { scale: 1, stones: 1, grid: 2, steps: [30, 84, 6, 14], lava: 1080 },
 ]
-let lvl = opt.has('q') ? Math.max(0, Math.min(3, opt.get('q') | 0)) : 3, top = 3, Q = LEVELS[lvl], slow = []
+let lvl = opt.has('q') ? Math.max(0, Math.min(3, opt.get('q') | 0)) : 3, top = 3, Q = LEVELS[lvl], slow = [], late = 0
 const log = []
-const setLevel = (n, why) => { log.push(why + ' > ' + n); lvl = n; Q = LEVELS[n]; slow = []; resize() }
-const wide = () => Math.max(2, Math.min(2560, cv.clientWidth * Math.min(devicePixelRatio, 2)) * Q.scale & ~1)
+const setLevel = (n, why) => { log.push(why + ' > ' + n); lvl = n; Q = LEVELS[n]; slow = []; late = 0; resize() }
+const wide = () => Math.max(2, Math.min(Q.max ?? 2560, Math.min(2560, cv.clientWidth * Math.min(devicePixelRatio, 2)) * Q.scale) & ~1)
 let R
 function resize() {
   if (R) for (const t of [...R.g, R.d, R.ao, R.hdr, ...R.vol, ...R.his, R.fin, ...R.bl]) t.destroy()
@@ -1023,8 +1059,14 @@ function uniforms(dt, ray) {
   U.set([...e, time, R.w, R.h, 1 / R.w, 1 / R.h, frame, dt, yaw, pw, ...l, 52000 * (.86 + .28 * pw), ...(ray ?? [0, 0, 0]), ray ? ray.m : 0, ...Q.steps, Math.max(1.025, half() + .04)], 80)
   lastNvp = nvp; dev.queue.writeBuffer(Ub, 0, U)
 }
-const simPass = (p, name, g) => { p.setPipeline(P[name]); p.setBindGroup(0, G0); p.setBindGroup(1, g); p.dispatchWorkgroups(name == 'pick' ? 1 : 128, name == 'pick' ? 1 : 128) }
-const steps = (p, n) => { for (let i = 0; i < n; i++) simPass(p, 'flow', simG[i & 1]) } // n stays even so the result lands in st[0]
+const simPass = (p, name, g) => { p.setPipeline(P[name]); p.setBindGroup(0, G0); p.setBindGroup(1, g); p.setBindGroup(2, bzG); p.dispatchWorkgroups(name == 'pick' ? 1 : 128, name == 'pick' ? 1 : 128) }
+const relist = p => { p.setBindGroup(1, lsG); p.setPipeline(P.clear); p.dispatchWorkgroups(1); p.setPipeline(P.list); p.dispatchWorkgroups(256) }
+const steps = (p, n) => { // n stays even so the result lands in st[0]
+  if (!sparse) { for (let i = 0; i < n; i++) simPass(p, 'flowAll', simG[i & 1]); return }
+  p.setBindGroup(0, G0); p.setBindGroup(2, bzG)
+  for (let i = 0; i < n; i++) { if (i % 8 == 0) { if (listed) { p.setBindGroup(1, simG[0]); p.setPipeline(P.mark); p.dispatchWorkgroupsIndirect(busyB, 0) } relist(p); listed = true; p.setPipeline(P.flow) } p.setBindGroup(1, simG[i & 1]); p.dispatchWorkgroupsIndirect(busyB, 0) }
+}
+let listed = false, sparse = opt.get('tiles') == 1 // skipping idle tiles pays off on slow cards only, so the warm-up times both ways
 
 // ---- setup: carve the land, read two heights back, let the lava run
 resize()
@@ -1038,14 +1080,17 @@ uniforms(0)
   console.log('cam', CAM[1].toFixed(1), 'vent', ventY.toFixed(1))
 }
 const t0 = performance.now()
-let owed = 64000, gap = 4 // slow cards stop early and catch up while running
-for (let i = 0; owed && performance.now() - t0 < (+opt.get('warm') || 8000); i++) {
-  owed -= 50; frame = i; uniforms(0); const e = dev.createCommandEncoder(), p = e.beginComputePass(); steps(p, 50); p.end(); dev.queue.submit([e.finish()]); if (i % gap == gap - 1) { await dev.queue.onSubmittedWorkDone(); if (performance.now() - t0 < 60) gap = 32; hint.textContent = `Warming up… ${(1 - owed / 64000) * 100 | 0}%` }
+let owed = 64000, gap = 4, cost = [] // slow cards stop early and catch up while running
+const batch = i => { owed -= 50; frame = i; uniforms(0); const e = dev.createCommandEncoder(), p = e.beginComputePass(); steps(p, 50); p.end(); dev.queue.submit([e.finish()]) }
+if (!opt.has('tiles')) for (let i = 0; i < 4; i++) { sparse = i > 1; await dev.queue.onSubmittedWorkDone(); const t = performance.now(); batch(i); await dev.queue.onSubmittedWorkDone(); const k = sparse | 0; cost[k] = Math.min(cost[k] ?? 1e9, performance.now() - t) }
+if (cost[0] < cost[1]) sparse = false
+for (let i = 1280 - owed / 50; owed && performance.now() - t0 < (+opt.get('warm') || 8000); i++) {
+  batch(i); if (i % gap == gap - 1) { await dev.queue.onSubmittedWorkDone(); if (performance.now() - t0 < 60) gap = 32; hint.textContent = `Warming up… ${(1 - owed / 64000) * 100 | 0}%` }
 }
 await dev.queue.onSubmittedWorkDone()
-if (!opt.has('q')) { const ms = (performance.now() - t0) / (64000 - owed) * 200; setLevel(ms < 6 ? 3 : ms < 14 ? 2 : ms < 35 ? 1 : 0, 'warm ' + ms.toFixed(1)) }
+if (!opt.has('q')) { const ms = (performance.now() - t0) / (64000 - owed) * 200 * (sparse && cost[0] ? cost[0] / cost[1] : 1); setLevel(ms < 6 ? 3 : ms < 14 ? 2 : ms < 35 ? 1 : 0, 'warm ' + ms.toFixed(1)) }
 window.__yaw = () => yaw; window.__retry = () => { calm = 0 }
-window.__state = () => ({ lvl, log, w: cv.width, owed, dug, warm: +(performance.now() - t0).toFixed(0) }); frame = 0
+window.__state = () => ({ lvl, log, sparse, cost, w: cv.width, owed, dug, warm: +(performance.now() - t0).toFixed(0) }); frame = 0
 
 window.__skip = async s => { for (let i = 0; i < s * 1080 / 200; i++) { frame++; uniforms(0); const e = dev.createCommandEncoder(), p = e.beginComputePass(); steps(p, 200); p.end(); dev.queue.submit([e.finish()]); if (i % 15 == 14) await dev.queue.onSubmittedWorkDone() } frame = 0 }
 // a few seconds of fountain before anyone looks
@@ -1053,8 +1098,8 @@ for (let i = 0; i < 240; i++) { frame = i + 1; time += .03; uniforms(.03); const
 const cA = (view, clear) => ({ view: view.createView(), loadOp: clear ? 'clear' : 'load', storeOp: 'store' })
 const qs = dev.features.has('timestamp-query') && dev.createQuerySet({ type: 'timestamp', count: 2 }), qb = dev.createBuffer({ size: 16, usage: BU.QUERY_RESOLVE | BU.COPY_SRC }); let tw
 const quad = (e, pipe, target, clear, ...g) => { const p = e.beginRenderPass({ colorAttachments: [cA(target, clear)], timestampWrites: pipe == P.out ? tw && { querySet: qs, endOfPassWriteIndex: 1 } || undefined : undefined }); p.setPipeline(pipe); g.forEach((b, i) => p.setBindGroup(i, b)); p.draw(3); p.end() }
-const drawMesh = (p, list) => { for (const m of list) { p.setVertexBuffer(0, m.vb); p.setIndexBuffer(m.ib, 'uint32'); p.drawIndexed(m.n, m.count, 0, 0, m.first) } }
-let last = performance.now(), ema = 16, acc = 0, gms = [], calm = 0, wait = 15000 // after a slow spell, try the better level again, less often each time
+const drawMesh = (p, list) => { for (const m of list) { const { ib, n } = Q.cut && m.less?.[Math.min(Q.cut, m.less.length) - 1] || m; p.setVertexBuffer(0, m.vb); p.setIndexBuffer(ib, 'uint32'); p.drawIndexed(n, m.count, 0, 0, m.first) } }
+let shade, last = performance.now(), ema = 16, acc = 0, gms = [], calm = 0, wait = 15000 // after a slow spell, try the better level again, less often each time
 // ---- sound: a low roar, a hiss that follows the lava, clots landing. Starts with the first click
 let au, quiet = false
 const mute = document.getElementById('mute'); mute.onclick = () => { quiet = !quiet; mute.textContent = quiet ? 'Unmute' : 'Mute'; if (au) au.out.gain.value = quiet ? 0 : .28 }
@@ -1072,9 +1117,9 @@ function tick(now) {
   if (dead) return
   if (cv.clientWidth && (cv.width != wide() || Math.abs(cv.height - cv.clientHeight * cv.width / cv.clientWidth) > 3)) resize()
   const raw = now - last; last = now
-  if (raw < 250) slow.push(raw)
-  if (slow.length >= 45 && !opt.has('q')) {
-    const f = slow.sort((a, b) => a - b)[22], g = gms.sort((a, b) => a - b)[gms.length >> 1]; slow = []; gms = []
+  if (raw < 2000) { slow.push(raw); late += raw }
+  if ((slow.length >= 45 || slow.length > 7 && late > 1200) && !opt.has('q')) {
+    const f = slow.sort((a, b) => a - b)[slow.length >> 1], g = gms.sort((a, b) => a - b)[gms.length >> 1]; slow = []; gms = []; late = 0
     const saver = !(g >= 22) && Math.abs(f - 33.3) < 1.5 // a battery saver's 30 Hz, not a slow card
     if (f > 21 && lvl && !saver) { top = lvl - 1; calm = now + wait; wait *= 3; setLevel(f > 45 && lvl > 1 ? lvl - 2 : lvl - 1, 'frame ' + f.toFixed(1) + ' gpu ' + g?.toFixed(1)) } else if (!(g >= 8) && f < 18 && (lvl < top || lvl < 3 && now > calm)) setLevel(lvl + 1, 'gpu ' + g?.toFixed(1))
   }
@@ -1087,19 +1132,22 @@ function tick(now) {
   const f = frame & 1, e = dev.createCommandEncoder()
   tw = qs
   let p = e.beginComputePass({ timestampWrites: tw ? { querySet: qs, beginningOfPassWriteIndex: 0 } : undefined })
-  if (ray) { simPass(p, 'pick', simG[0]); simPass(p, 'dig', simG[0]); simPass(p, 'flow', simG[1]) } acc = Math.min(acc + dt * Q.lava, 36); { let n = acc & ~1; acc -= n; if (owed) { const x = Math.min(owed, n); owed -= x; n += x } steps(p, n) }
+  if (ray) { simPass(p, 'pick', simG[0]); simPass(p, 'dig', simG[0]); simPass(p, 'flowAll', simG[1]); simPass(p, 'markAll', simG[0]) } acc = Math.min(acc + dt * Q.lava, 36); { let n = acc & ~1; acc -= n; if (owed && ema < 20) { const x = Math.min(owed, n); owed -= x; n += x } steps(p, n) }
   p.setPipeline(P.derive); p.setBindGroup(0, G0); p.setBindGroup(1, derG); p.dispatchWorkgroups(64, 64); mips(p, emiM, 512)
   p.setPipeline(P.move); p.setBindGroup(0, G0); p.setBindGroup(1, moveG); p.dispatchWorkgroups(Math.ceil(NS / 64))
   p.setPipeline(P.burn); p.setBindGroup(1, Wg); p.setBindGroup(2, burnG); p.dispatchWorkgroups(1); p.end()
   const dA = (t) => ({ view: t.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' })
-  p = e.beginRenderPass({ colorAttachments: [], depthStencilAttachment: dA(shadow) }); p.setBindGroup(0, G0); p.setBindGroup(1, Wg); p.setBindGroup(2, instG)
-  const stones = seen(); p.setPipeline(P.rockS); drawMesh(p, heroes); drawMesh(p, stones.filter(m => m.shadows)); p.setPipeline(P.treeS); drawMesh(p, trees); p.end()
+  const stones = seen(), key = lvl + ' ' + stones.map(m => m.first)
+  if (frame % 4 == 0 || key != shade) {
+    shade = key; p = e.beginRenderPass({ colorAttachments: [], depthStencilAttachment: dA(shadow) }); p.setBindGroup(0, G0); p.setBindGroup(1, Wg); p.setBindGroup(2, instG)
+    p.setPipeline(P.rockS); drawMesh(p, heroes); drawMesh(p, stones.filter(m => m.shadows)); p.setPipeline(P.treeS); drawMesh(p, trees); p.end()
+  }
   p = e.beginRenderPass({ colorAttachments: R.g.map(t => cA(t, 1)), depthStencilAttachment: dA(R.d) }); p.setBindGroup(0, G0); p.setBindGroup(1, Wg); p.setBindGroup(2, instG)
   p.setPipeline(P.rock); drawMesh(p, heroes); drawMesh(p, stones); p.setPipeline(P.tree); drawMesh(p, trees)
   p.setPipeline(P.terr); { const g = grid(Q.grid); p.setIndexBuffer(g.ib, 'uint32'); p.drawIndexed(g.n) } p.end()
   quad(e, P.ao, R.ao, 1, G0, R.aoG); quad(e, P.vol, R.vol[f], 1, G0, Wg, R.voG[f]); quad(e, P.light, R.hdr, 1, G0, Wg, R.liG[f]); quad(e, P.taa, R.his[f], 1, G0, R.taG[f])
   p = e.beginRenderPass({ colorAttachments: [cA(R.fin, 1)] }); p.setBindGroup(0, G0); p.setPipeline(P.copy); p.setBindGroup(1, R.cpG[f]); p.draw(3)
-  p.setBindGroup(1, R.spG); p.setPipeline(P.spark); p.draw(6, NS); p.setPipeline(P.ember); p.draw(6, NE); p.setPipeline(P.flame); p.setBindGroup(2, instG); p.draw(6, 12 * 110); p.end()
+  p.setBindGroup(1, R.spG); p.setPipeline(P.spark); p.draw(6, NS * (Q.sparks ?? 1)); p.setPipeline(P.ember); p.draw(6, NE); p.setPipeline(P.flame); p.setBindGroup(2, instG); p.draw(6, 12 * 110); p.end()
   R.bl.forEach((t, i) => quad(e, P.down, t, 1, G0, R.dnG[i])); for (let i = R.bl.length - 1; i > 0; i--) quad(e, P.up, R.bl[i - 1], 0, G0, R.upG[i])
   quad(e, P.out, ctx.getCurrentTexture(), 1, G0, R.ouG)
   let rb; if (tw) { rb = dev.createBuffer({ size: 16, usage: BU.COPY_DST | BU.MAP_READ }); e.resolveQuerySet(qs, 0, 2, qb, 0); e.copyBufferToBuffer(qb, 0, rb, 0, 16) }
