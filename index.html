@@ -19,6 +19,7 @@
 <style>
 html,body{margin:0;height:100%;background:#05070b;overflow:hidden}
 canvas{width:100vw;height:100vh;height:100dvh;display:block;cursor:crosshair;touch-action:none}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;object-position:43%}
 p{position:fixed;left:24px;bottom:18px;margin:0;font:15px/1.4 Georgia,serif;color:#e9d9c8;opacity:.8;transition:opacity 1.2s;pointer-events:none;text-shadow:0 1px 6px #000;max-width:calc(100vw - 190px)}
 nav{position:fixed;right:24px;bottom:18px;font:15px/1.4 Georgia,serif;opacity:.6;transition:opacity .2s;text-shadow:0 1px 6px #000}
 [hidden]{display:none!important}
@@ -817,11 +818,16 @@ const byHand = `fn tapS(uv: vec2f) -> vec4f { let x = uv*GRID - 0.5; let i = vec
 const $ = id => { const s = document.getElementById(id).textContent; return filt ? s : s.replace(/fn tapS.*/, () => byHand) }
 const cv = document.getElementById('c'), hint = document.getElementById('hint')
 let dead, fade
-const fail = m => { if (dead) throw Error(m); dead = true; clearTimeout(fade); cv.style.display = 'none'; hint.textContent = m; hint.style.cssText = 'opacity:1;font-size:24px'; document.getElementById('mute').hidden = true; document.body.style.background = '#05070b url(poster.jpg) center/cover'; throw Error(m) }
+const fail = m => { if (dead) throw Error(m); dead = true; clearTimeout(fade); cv.style.display = 'none'; hint.textContent = m; hint.style.cssText = 'opacity:1;font-size:20px;bottom:56px;max-width:min(34em,calc(100vw - 48px))'; document.getElementById('mute').hidden = true; document.body.style.background = '#05070b url(poster.jpg) center/cover'; throw Error(m) }
+const film = () => { // no WebGPU: a recording instead
+  const v = document.createElement('video'); Object.assign(v, { src: 'clip.mp4', poster: 'poster.jpg', muted: true, loop: true, playsInline: true }); v.setAttribute('aria-label', 'Recording: a channel is dug by hand, lava runs down it and a dead tree catches fire')
+  cv.after(v); if (matchMedia('(prefers-reduced-motion:reduce)').matches) v.controls = true; else v.play().catch(() => v.controls = true)
+  return fail(matchMedia('(pointer:coarse)').matches ? "This browser can't run the volcano on this device, so here's a recording. Open the page on a computer to dig." : "This browser can't run the volcano, so here's a recording. To dig, open the page in a current Chrome, Edge or Safari.")
+}
 const broke = e => { console.error(e); if (!dead && !window.__ready) try { fail('The graphics card could not start this page. Try reloading.') } catch {} }
 main().catch(broke)
 async function main() {
-const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }) ?? fail('This page needs WebGPU. Try a current Chrome, Edge or Safari.')
+const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }) ?? film()
 const opt = new URLSearchParams(location.search)
 filt = adapter.features.has('float32-filterable') && !opt.has('byhand')
 const dev = await adapter.requestDevice({ requiredFeatures: ['float32-filterable', 'timestamp-query'].filter(f => adapter.features.has(f)), requiredLimits: { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize, maxBufferSize: adapter.limits.maxBufferSize } })
